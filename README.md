@@ -12,9 +12,10 @@
 - **boomer 风格物理手感和快捷键**：以鼠标光标为中心的指数缩放、惯性拖拽、水平镜像、手电筒渐显/半径调节。
 - **动态过滤切换**：放大倍数 ≥ 2× 时自动切换为邻近像素过滤（`GL_NEAREST`）方便查看像素细节，也可按 `n` 键手动切换自动/邻近/线性过滤。
 - **自定义片段着色器与热重载**：支持 `--shader` 传入自定义 GLSL 着色器，并可通过 `Ctrl + R` 实时热重载。
-- **单实例 Toggle 切换**：默认启用单实例互斥（通过 `$XDG_RUNTIME_DIR/goomer.sock`），再次按下绑定的全局快捷键会直接关闭正在运行的 `goomer`，避免误触打开多层窗口；也可通过 `--allow-multiple` 允许多开。
-- **可配置截图闪烁与窗口动画**：支持通过配置文件或命令行开关控制是否播放截图白屏闪烁与窗口弹出/全屏/关闭动画（配合扩展 v2）。
-- **低延迟并行初始化**：Wayland 全局对象发现、EGL 上下文与着色器编译与后台截屏并行执行。
+- **单实例 Toggle 切换与常驻 `--daemon`**：默认启用单实例互斥（通过 `$XDG_RUNTIME_DIR/goomer.sock`），再次按下绑定的全局快捷键会直接关闭正在运行的 `goomer`；启用 `--daemon` 后台预热模式后，Wayland/EGL 上下文与 D-Bus 会话常驻内存，快捷键几乎零延迟瞬时弹出与收回。
+- **可辨识的状态指示与瞬时冻结遮罩**：进入放大模式后自动切换提示光标（默认放大镜 `zoom-in`，可配 `grab` / `crosshair` / `default`）并在视口边缘渲染高亮边框与入场脉冲；配合扩展 v3，按下快捷键后 ~5ms 内先用 GPU 纹理冻结屏幕并拦截鼠标点击，彻底杜绝延迟期间误拖动底层窗口。
+- **可配置截图闪烁与窗口动画**：支持通过配置文件或命令行开关控制是否播放截图白屏闪烁与窗口弹出/全屏/关闭动画（配合扩展 v3）。
+- **低延迟并行初始化**：Wayland 全局对象发现、EGL 上下文与着色器编译与后台截屏并行执行，并支持 `GRW0` 原始像素直传加载。
 
 ## 构建与安装
 
@@ -75,6 +76,9 @@ goomer [OPTIONS]
 - `--windowed`：以普通窗口模式打开而非全屏
 - `--flash` / `--no-flash`：开启或关闭截图时的白屏闪烁效果（覆盖配置文件中的 `capture_flash`）
 - `--window-animation` / `--no-window-animation`：开启或关闭窗口打开/全屏/关闭时的 GNOME 过渡动画（覆盖配置文件中的 `window_animation`）
+- `--border` / `--no-border`：开启或关闭截图视口状态边框（覆盖配置文件中的 `border`）
+- `--daemon`：以预热后台守护模式运行，监听 `$XDG_RUNTIME_DIR/goomer.sock`，每次运行 `goomer` 即可瞬时弹出/收回放大器
+- `--quit-daemon`：通知正在运行的 `goomer --daemon` 干净退出
 - `--allow-multiple`：允许同时启动多个 `goomer` 实例（默认再次运行会关闭已打开的实例）
 - `--keep-screenshot`：保留 Portal/GNOME 返回的临时截图文件
 - `-v, --verbose`：输出详细调试日志到 stderr
@@ -101,15 +105,27 @@ flashlight_softness = 0.15
 pixelated_zoom = true
 capture_flash = false
 window_animation = false
+cursor_shape = zoom-in
+border = true
+border_width = 3.0
+border_color = #63b3ed
+border_alpha = 0.75
+border_pulse = true
 ```
 
-## 消除截图闪屏与全屏动画（GNOME 配套扩展）
+新增状态指示配置说明：
+- `cursor_shape`：进入截图后的空闲光标样式，支持 `zoom-in`（放大镜）、`grab`（抓手）、`crosshair`（十字准星）、`default`（系统默认箭头）。
+- `border` / `border_width` / `border_color` / `border_alpha`：在视口四周绘制极细状态边框，一眼区分当前处于截图内还是真实桌面。
+- `border_pulse`：进入截图首帧播放 250ms 边缘高亮脉冲，确认画面已冻结且可交互。
 
-GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全屏窗口打开/关闭时播放桌面过渡动画。仓库内置了一个极简配套 GNOME Shell 扩展（[gnome-extension/goomer@goomer](gnome-extension/goomer@goomer)），用于：
+## 消除截图闪屏、瞬时冻结遮罩与全屏动画（GNOME 配套扩展 v3）
 
-1. **可控的截图闪屏**：默认通过 `Shell.Screenshot` 静默抓屏（可通过 `capture_flash = true` 或 `--flash` 按需开启闪烁，且不阻塞窗口显示）；
-2. **可控的窗口动画**：仅针对 `goomer` 窗口按配置跳过或保留入场、全屏切换与关闭动画（可通过 `window_animation = true` 或 `--window-animation` 按需开启），不影响其他应用；
-3. **多显示器优化**：在多屏环境下仅截取当前所在显示器，缩短抓屏与编码耗时。
+GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全屏窗口打开/关闭时播放桌面过渡动画。仓库内置了一个极简配套 GNOME Shell 扩展（[gnome-extension/goomer@goomer](gnome-extension/goomer@goomer)），在 **v3** 中提供：
+
+1. **瞬时 GPU 冻结遮罩与防误触隔离**：通过 `Shell.Screenshot.screenshot_stage_to_content()` 在数毫秒内直接获取 GPU 纹理并覆盖当前显示器，同时同步显示提示光标与状态边框、拦截鼠标点击/拖拽，彻底防止快捷键刚按下时误移动或误点击底层窗口；待 `goomer` 首帧渲染完成后自动无缝撤除。
+2. **可控的截图闪屏**：默认静默抓屏（可通过 `capture_flash = true` 或 `--flash` 按需开启闪烁，且不阻塞窗口显示）；
+3. **可控的窗口动画**：仅针对 `goomer` 窗口按配置跳过或保留入场、全屏切换与关闭动画（可通过 `window_animation = true` 或 `--window-animation` 按需开启），不影响其他应用；
+4. **多显示器优化**：在多屏环境下仅截取当前所在显示器，缩短抓屏与编码耗时。
 
 ### 安装与升级
 
@@ -117,7 +133,7 @@ GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全
 ./scripts/install-gnome-extension.sh
 ```
 
-> **提示**：Wayland 下的 GNOME Shell 无法热加载新安装或升级后的扩展 JS 模块。初次安装或从旧版本升级到 v2 后，请**注销当前桌面会话并重新登录一次**，然后确认已启用：
+> **提示**：Wayland 下的 GNOME Shell 无法热加载新安装或升级后的扩展 JS 模块。初次安装或升级到 v3 后，请**注销当前桌面会话并重新登录一次**，然后确认已启用：
 > ```bash
 > gnome-extensions enable goomer@goomer
 > ```
@@ -128,6 +144,23 @@ GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全
 
 ```bash
 ./scripts/install-gnome-extension.sh --uninstall
+```
+
+## 后台常驻模式（`--daemon` 推荐）
+
+如果希望按下快捷键时完全跳过冷启动进程、Wayland 连接和 EGL 上下文初始化，可以在桌面会话中常驻运行 `goomer --daemon`：
+
+- 现有全局快捷键命令**保持 `goomer` 不变**（无需修改 GNOME 快捷键）；
+- 首次运行 `goomer` 会通知后台守护进程立即抓屏并贴图弹出，再次运行 `goomer`（或按 `q` / `Esc`）会立即销毁窗口并回到 0% CPU 休眠待命；
+- 守护进程每次唤起前会自动重新读取配置文件，修改配置无需重启守护进程；如需退出守护进程，可执行 `goomer --quit-daemon`。
+
+仓库提供了 systemd 用户服务模板 [scripts/goomer.service](scripts/goomer.service)，可直接安装并开机自启：
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp scripts/goomer.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now goomer.service
 ```
 
 ## GNOME Wayland 使用提示
@@ -169,3 +202,6 @@ GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全
 - `u_fl_radius` (`float`)：当前手电筒物理像素半径
 - `u_fl_softness` (`float`)：边缘柔和度
 - `u_time` (`float`)：运行时间（秒）
+- `u_border_width` (`float`)：状态边框物理像素宽度
+- `u_border_color` (`vec4`)：状态边框 RGBA 颜色
+- `u_border_pulse` (`float`)：入场脉冲强度（`1.0 -> 0.0`）
