@@ -89,6 +89,20 @@ pub struct Cli {
     #[arg(long = "allow-multiple")]
     pub allow_multiple: bool,
 
+    /// Run as a pre-warmed background daemon waiting on the control socket for instant toggle activation.
+    #[arg(
+        long = "daemon",
+        conflicts_with_all = ["image", "allow_multiple", "new_config", "quit_daemon"]
+    )]
+    pub daemon: bool,
+
+    /// Request a running goomer daemon to exit cleanly.
+    #[arg(
+        long = "quit-daemon",
+        conflicts_with_all = ["daemon", "image", "allow_multiple", "new_config"]
+    )]
+    pub quit_daemon: bool,
+
     /// Do not delete temporary screenshot files created by the portal/GNOME backend.
     #[arg(long = "keep-screenshot")]
     pub keep_screenshot: bool,

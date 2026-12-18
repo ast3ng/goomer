@@ -1,18 +1,44 @@
 use anyhow::{Context, Result};
 use std::env;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Command exchanged over the single-instance Unix control socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcCommand {
+    Toggle,
+    QuitDaemon,
+    Ping,
+}
+
+impl IpcCommand {
+    fn as_wire_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Toggle => b"toggle\n",
+            Self::QuitDaemon => b"quit-daemon\n",
+            Self::Ping => b"ping\n",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Self {
+        match raw.trim() {
+            "quit-daemon" => Self::QuitDaemon,
+            "ping" => Self::Ping,
+            _ => Self::Toggle,
+        }
+    }
+}
 
 /// Outcome of attempting to acquire the single-instance control socket.
 #[derive(Debug)]
 pub enum AcquireResult {
     /// This process is now the primary running instance.
     Primary(SingleInstance),
-    /// An existing instance was already running and has been signaled to exit.
+    /// An existing instance was already running and received the control command.
     SignaledExisting,
 }
 
@@ -34,13 +60,27 @@ impl SingleInstance {
         env::temp_dir().join("goomer.sock")
     }
 
-    /// Acquires the default single-instance socket or signals the active instance to quit.
+    /// Acquires the default single-instance socket or sends `Toggle` to the active instance.
     pub fn acquire() -> Result<AcquireResult> {
-        Self::acquire_at(Self::socket_path())
+        Self::acquire_with_command(IpcCommand::Toggle)
     }
 
-    /// Acquires the single-instance socket at `path` or signals the active instance to quit.
+    /// Acquires the default single-instance socket or sends `cmd_if_existing` to the active instance.
+    pub fn acquire_with_command(cmd_if_existing: IpcCommand) -> Result<AcquireResult> {
+        Self::acquire_at_with_command(Self::socket_path(), cmd_if_existing)
+    }
+
+    /// Acquires the single-instance socket at `path` or sends `Toggle` to the active instance.
+    #[cfg(test)]
     pub fn acquire_at(path: PathBuf) -> Result<AcquireResult> {
+        Self::acquire_at_with_command(path, IpcCommand::Toggle)
+    }
+
+    /// Acquires the single-instance socket at `path` or sends `cmd_if_existing` to the active instance.
+    pub fn acquire_at_with_command(
+        path: PathBuf,
+        cmd_if_existing: IpcCommand,
+    ) -> Result<AcquireResult> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -50,7 +90,7 @@ impl SingleInstance {
         match UnixListener::bind(&path) {
             Ok(listener) => Self::finish_bind(listener, path),
             Err(err) if err.kind() == ErrorKind::AddrInUse => {
-                if try_signal_existing(&path) {
+                if try_send_command(&path, cmd_if_existing) {
                     return Ok(AcquireResult::SignaledExisting);
                 }
                 // Stale socket left behind by an unclean exit; remove and rebind.
@@ -66,6 +106,16 @@ impl SingleInstance {
         }
     }
 
+    /// Sends a control command to an existing instance without binding a socket.
+    pub fn send_only(cmd: IpcCommand) -> bool {
+        Self::send_only_at(&Self::socket_path(), cmd)
+    }
+
+    /// Sends a control command to an existing instance at `path` without binding a socket.
+    pub fn send_only_at(path: &Path, cmd: IpcCommand) -> bool {
+        try_send_command(path, cmd)
+    }
+
     fn finish_bind(listener: UnixListener, path: PathBuf) -> Result<AcquireResult> {
         listener
             .set_nonblocking(true)
@@ -78,19 +128,30 @@ impl SingleInstance {
         self.listener.as_fd()
     }
 
-    /// Returns true if another instance connected to request toggle-quit.
-    pub fn poll_quit_requested(&self) -> bool {
-        let mut quit = false;
+    /// Drains all pending IPC commands from the control socket.
+    pub fn poll_commands(&self) -> Vec<IpcCommand> {
+        let mut cmds = Vec::new();
         loop {
             match self.listener.accept() {
-                Ok((_stream, _addr)) => {
-                    quit = true;
+                Ok((mut stream, _addr)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut buf = [0u8; 64];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    cmds.push(IpcCommand::from_wire(&text));
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
         }
-        quit
+        cmds
+    }
+
+    /// Returns true if another instance connected to request toggle-quit.
+    pub fn poll_quit_requested(&self) -> bool {
+        self.poll_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, IpcCommand::Toggle | IpcCommand::QuitDaemon))
     }
 }
 
@@ -100,11 +161,11 @@ impl Drop for SingleInstance {
     }
 }
 
-fn try_signal_existing(path: &Path) -> bool {
+fn try_send_command(path: &Path, cmd: IpcCommand) -> bool {
     match UnixStream::connect(path) {
         Ok(mut stream) => {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.write_all(b"quit\n");
+            let _ = stream.write_all(cmd.as_wire_bytes());
             let _ = stream.flush();
             true
         }
@@ -157,5 +218,35 @@ mod tests {
             AcquireResult::Primary(_) => {}
             AcquireResult::SignaledExisting => panic!("stale socket should be replaced"),
         }
+    }
+
+    #[test]
+    fn daemon_commands_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("daemon.sock");
+
+        let daemon = match SingleInstance::acquire_at_with_command(sock.clone(), IpcCommand::Ping)
+            .unwrap()
+        {
+            AcquireResult::Primary(inst) => inst,
+            AcquireResult::SignaledExisting => panic!("first bind should succeed"),
+        };
+
+        assert!(matches!(
+            SingleInstance::acquire_at_with_command(sock.clone(), IpcCommand::Ping).unwrap(),
+            AcquireResult::SignaledExisting
+        ));
+        assert!(SingleInstance::send_only_at(&sock, IpcCommand::Toggle));
+        assert!(SingleInstance::send_only_at(&sock, IpcCommand::QuitDaemon));
+
+        assert_eq!(
+            daemon.poll_commands(),
+            vec![IpcCommand::Ping, IpcCommand::Toggle, IpcCommand::QuitDaemon]
+        );
+        assert!(daemon.poll_commands().is_empty());
+        assert!(!SingleInstance::send_only_at(
+            &dir.path().join("missing.sock"),
+            IpcCommand::QuitDaemon
+        ));
     }
 }

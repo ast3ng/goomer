@@ -55,7 +55,6 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     /// Creates a new lazily-connected capture session.
-    #[allow(dead_code)]
     pub fn new() -> Self {
         Self { dbus: None }
     }
@@ -75,7 +74,6 @@ impl CaptureSession {
     }
 
     /// Acquires the screenshot or image according to CLI options, reusing the session D-Bus connection.
-    #[allow(dead_code)]
     pub fn capture_screen(
         &mut self,
         opts: &CaptureOptions,

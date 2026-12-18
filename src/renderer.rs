@@ -184,107 +184,179 @@ impl Drop for EglPreInit {
     }
 }
 
-/// Hardware-accelerated EGL + OpenGL renderer bound to a Wayland surface.
-pub struct Renderer {
-    egl: egl::Instance<egl::Static>,
-    egl_display: egl::Display,
-    egl_context: egl::Context,
-    egl_surface: egl::Surface,
-    wl_egl_window: Option<WlEglWindow>,
-    gl_api: GlApi,
+struct CompiledPipeline {
     program: GLuint,
     vao: GLuint,
-    texture: GLuint,
     uniforms: UniformLocations,
+}
+
+struct ActiveSurface {
+    egl_surface: egl::Surface,
+    wl_egl_window: WlEglWindow,
+    texture: GLuint,
     img_size: [f32; 2],
     viewport_size: [i32; 2],
     current_nearest: bool,
 }
 
+/// Hardware-accelerated EGL + OpenGL renderer capable of attaching/detaching Wayland surfaces across daemon cycles.
+pub struct Renderer {
+    egl: egl::Instance<egl::Static>,
+    egl_display: egl::Display,
+    egl_config: egl::Config,
+    egl_context: egl::Context,
+    gl_api: GlApi,
+    initial_frag_source: String,
+    pipeline: Option<CompiledPipeline>,
+    active: Option<ActiveSurface>,
+}
+
 impl Renderer {
+    /// Creates a detached renderer holding a pre-warmed EGL display/context ready for fast surface attachment.
+    pub fn from_preinit_detached(mut pre: EglPreInit) -> Self {
+        pre.consumed = true;
+        Self {
+            egl: egl::Instance::new(egl::Static),
+            egl_display: pre.egl_display,
+            egl_config: pre.egl_config,
+            egl_context: pre.egl_context,
+            gl_api: pre.gl_api,
+            initial_frag_source: pre.frag_source.clone(),
+            pipeline: None,
+            active: None,
+        }
+    }
+
     /// Creates a Wayland EGL surface and screen texture from a pre-initialized EGL context.
     pub fn from_preinit(
-        mut pre: EglPreInit,
+        pre: EglPreInit,
         wl_surface_ptr: *mut wl_proxy,
         width: i32,
         height: i32,
         image: &CapturedImage,
     ) -> Result<Self> {
-        let wl_egl_window = WlEglWindow::new(wl_surface_ptr, width, height)?;
+        let mut renderer = Self::from_preinit_detached(pre);
+        renderer.attach_surface(wl_surface_ptr, width, height, image)?;
+        Ok(renderer)
+    }
+
+    /// Attaches a newly mapped Wayland surface and uploads the captured screen texture.
+    pub fn attach_surface(
+        &mut self,
+        wl_surface_ptr: *mut wl_proxy,
+        width: i32,
+        height: i32,
+        image: &CapturedImage,
+    ) -> Result<()> {
+        self.detach_surface();
+
+        let w = width.max(1);
+        let h = height.max(1);
+        let wl_egl_window = WlEglWindow::new(wl_surface_ptr, w, h)?;
         let egl_surface = unsafe {
-            pre.egl.create_window_surface(
-                pre.egl_display,
-                pre.egl_config,
+            self.egl.create_window_surface(
+                self.egl_display,
+                self.egl_config,
                 wl_egl_window.as_native(),
                 None,
             )
         }
         .context("eglCreateWindowSurface failed")?;
 
-        if let Err(err) = pre.egl.make_current(
-            pre.egl_display,
+        if let Err(err) = self.egl.make_current(
+            self.egl_display,
             Some(egl_surface),
             Some(egl_surface),
-            Some(pre.egl_context),
+            Some(self.egl_context),
         ) {
-            let _ = pre.egl.destroy_surface(pre.egl_display, egl_surface);
+            let _ = self.egl.destroy_surface(self.egl_display, egl_surface);
             return Err(err).context("eglMakeCurrent failed");
         }
 
         // Critical on Wayland: disable EGL swap interval blocking so wl_surface.frame() drives pacing
         // and Wayland input/ping dispatch never stalls inside eglSwapBuffers.
-        if let Err(err) = pre.egl.swap_interval(pre.egl_display, 0) {
+        if let Err(err) = self.egl.swap_interval(self.egl_display, 0) {
             eprintln!("Warning: eglSwapInterval(0) failed: {err}");
         }
 
-        gl::load_with(|name| match pre.egl.get_proc_address(name) {
-            Some(f) => f as *const c_void,
-            None => ptr::null(),
-        });
+        if self.pipeline.is_none() {
+            gl::load_with(|name| match self.egl.get_proc_address(name) {
+                Some(f) => f as *const c_void,
+                None => ptr::null(),
+            });
 
-        let mut vao: GLuint = 0;
-        unsafe {
-            gl::GenVertexArrays(1, &mut vao);
-            gl::BindVertexArray(vao);
+            let mut vao: GLuint = 0;
+            unsafe {
+                gl::GenVertexArrays(1, &mut vao);
+                gl::BindVertexArray(vao);
+            }
+
+            let program = match compile_program(
+                vertex_shader_source(self.gl_api),
+                &self.initial_frag_source,
+            ) {
+                Ok(prog) => prog,
+                Err(err) => {
+                    unsafe { gl::DeleteVertexArrays(1, &vao) };
+                    let _ = self.egl.make_current(self.egl_display, None, None, None);
+                    let _ = self.egl.destroy_surface(self.egl_display, egl_surface);
+                    return Err(err);
+                }
+            };
+
+            let uniforms = unsafe { UniformLocations::query(program) };
+            self.pipeline = Some(CompiledPipeline {
+                program,
+                vao,
+                uniforms,
+            });
         }
 
-        let program = match compile_program(vertex_shader_source(pre.gl_api), &pre.frag_source) {
-            Ok(prog) => prog,
-            Err(err) => {
-                unsafe { gl::DeleteVertexArrays(1, &vao) };
-                let _ = pre.egl.make_current(pre.egl_display, None, None, None);
-                let _ = pre.egl.destroy_surface(pre.egl_display, egl_surface);
-                return Err(err);
-            }
-        };
-
-        let uniforms = unsafe { UniformLocations::query(program) };
         let texture = unsafe { upload_rgba_texture(image) };
-        let w = width.max(1);
-        let h = height.max(1);
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+            if self.gl_api == GlApi::Desktop33 {
+                gl::DrawBuffer(gl::BACK);
+            }
             gl::Disable(gl::SCISSOR_TEST);
             gl::Viewport(0, 0, w, h);
         }
 
-        pre.consumed = true;
-
-        Ok(Self {
-            egl: egl::Instance::new(egl::Static),
-            egl_display: pre.egl_display,
-            egl_context: pre.egl_context,
+        self.active = Some(ActiveSurface {
             egl_surface,
-            wl_egl_window: Some(wl_egl_window),
-            gl_api: pre.gl_api,
-            program,
-            vao,
+            wl_egl_window,
             texture,
-            uniforms,
             img_size: [image.width as f32, image.height as f32],
             viewport_size: [w, h],
             current_nearest: false,
-        })
+        });
+
+        Ok(())
+    }
+
+    /// Detaches the active Wayland EGL surface and frees its screen texture while keeping the EGL context warm.
+    pub fn detach_surface(&mut self) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        if self
+            .egl
+            .make_current(
+                self.egl_display,
+                Some(active.egl_surface),
+                Some(active.egl_surface),
+                Some(self.egl_context),
+            )
+            .is_ok()
+        {
+            unsafe {
+                gl::DeleteTextures(1, &active.texture);
+            }
+        }
+        let _ = self.egl.make_current(self.egl_display, None, None, None);
+        let _ = self.egl.destroy_surface(self.egl_display, active.egl_surface);
+        // Destroy wl_egl_window after EGLSurface is destroyed.
+        drop(active.wl_egl_window);
     }
 
     /// Recompiles and swaps in the custom (or default) fragment shader without interrupting rendering on failure.
@@ -293,30 +365,35 @@ impl Renderer {
             Some(path) => load_custom_fragment_shader(path)?,
             None => default_fragment_shader_source(self.gl_api).to_string(),
         };
+        self.initial_frag_source = frag_src.clone();
+        let Some(pipeline) = self.pipeline.as_mut() else {
+            return Ok(());
+        };
         let new_program = compile_program(vertex_shader_source(self.gl_api), &frag_src)?;
         let new_uniforms = unsafe { UniformLocations::query(new_program) };
         unsafe {
-            gl::DeleteProgram(self.program);
+            gl::DeleteProgram(pipeline.program);
         }
-        self.program = new_program;
-        self.uniforms = new_uniforms;
+        pipeline.program = new_program;
+        pipeline.uniforms = new_uniforms;
         Ok(())
     }
 
     /// Resizes the Wayland EGL surface and GL viewport to physical pixel dimensions.
     pub fn resize(&mut self, width: i32, height: i32) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
         let w = width.max(1);
         let h = height.max(1);
-        if self.viewport_size == [w, h] {
+        if active.viewport_size == [w, h] {
             return;
         }
-        if let Some(ref mut win) = self.wl_egl_window {
-            win.resize(w, h);
-        }
+        active.wl_egl_window.resize(w, h);
         unsafe {
             gl::Viewport(0, 0, w, h);
         }
-        self.viewport_size = [w, h];
+        active.viewport_size = [w, h];
     }
 
     /// Renders a frame and swaps EGL buffers.
@@ -332,86 +409,99 @@ impl Renderer {
         border: BorderRenderState,
         elapsed_sec: f32,
     ) -> Result<()> {
-        let win_size = [self.viewport_size[0] as f32, self.viewport_size[1] as f32];
-        let eff_scale = camera.effective_scale(win_size, self.img_size);
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow!("render called without an attached EGL surface"))?;
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| anyhow!("render called before GL pipeline initialization"))?;
+
+        let win_size = [active.viewport_size[0] as f32, active.viewport_size[1] as f32];
+        let eff_scale = camera.effective_scale(win_size, active.img_size);
         let use_nearest = filter_override.unwrap_or(config.pixelated_zoom && camera.scale >= 2.0);
 
         unsafe {
-            gl::BindTexture(gl::TEXTURE_2D, self.texture);
-            if use_nearest != self.current_nearest {
+            gl::BindTexture(gl::TEXTURE_2D, active.texture);
+            if use_nearest != active.current_nearest {
                 let mag = if use_nearest {
                     gl::NEAREST as GLint
                 } else {
                     gl::LINEAR as GLint
                 };
                 gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, mag);
-                self.current_nearest = use_nearest;
+                active.current_nearest = use_nearest;
             }
 
             gl::ClearColor(0.08, 0.08, 0.09, 1.0);
             gl::Clear(gl::COLOR_BUFFER_BIT);
-            gl::UseProgram(self.program);
-            gl::BindVertexArray(self.vao);
+            gl::UseProgram(pipeline.program);
+            gl::BindVertexArray(pipeline.vao);
             gl::ActiveTexture(gl::TEXTURE0);
 
-            if self.uniforms.tex >= 0 {
-                gl::Uniform1i(self.uniforms.tex, 0);
+            if pipeline.uniforms.tex >= 0 {
+                gl::Uniform1i(pipeline.uniforms.tex, 0);
             }
-            if self.uniforms.resolution >= 0 {
-                gl::Uniform2f(self.uniforms.resolution, win_size[0], win_size[1]);
+            if pipeline.uniforms.resolution >= 0 {
+                gl::Uniform2f(pipeline.uniforms.resolution, win_size[0], win_size[1]);
             }
-            if self.uniforms.image_size >= 0 {
-                gl::Uniform2f(self.uniforms.image_size, self.img_size[0], self.img_size[1]);
-            }
-            if self.uniforms.camera_pos >= 0 {
+            if pipeline.uniforms.image_size >= 0 {
                 gl::Uniform2f(
-                    self.uniforms.camera_pos,
+                    pipeline.uniforms.image_size,
+                    active.img_size[0],
+                    active.img_size[1],
+                );
+            }
+            if pipeline.uniforms.camera_pos >= 0 {
+                gl::Uniform2f(
+                    pipeline.uniforms.camera_pos,
                     camera.position[0],
                     camera.position[1],
                 );
             }
-            if self.uniforms.camera_scale >= 0 {
-                gl::Uniform1f(self.uniforms.camera_scale, eff_scale);
+            if pipeline.uniforms.camera_scale >= 0 {
+                gl::Uniform1f(pipeline.uniforms.camera_scale, eff_scale);
             }
-            if self.uniforms.mirror >= 0 {
-                gl::Uniform1f(self.uniforms.mirror, camera.mirror_sign());
+            if pipeline.uniforms.mirror >= 0 {
+                gl::Uniform1f(pipeline.uniforms.mirror, camera.mirror_sign());
             }
-            if self.uniforms.mouse >= 0 {
-                gl::Uniform2f(self.uniforms.mouse, mouse_px[0], mouse_px[1]);
+            if pipeline.uniforms.mouse >= 0 {
+                gl::Uniform2f(pipeline.uniforms.mouse, mouse_px[0], mouse_px[1]);
             }
-            if self.uniforms.fl_shadow >= 0 {
-                gl::Uniform1f(self.uniforms.fl_shadow, flashlight.shadow);
+            if pipeline.uniforms.fl_shadow >= 0 {
+                gl::Uniform1f(pipeline.uniforms.fl_shadow, flashlight.shadow);
             }
-            if self.uniforms.fl_radius >= 0 {
-                gl::Uniform1f(self.uniforms.fl_radius, flashlight.radius * scale_factor);
+            if pipeline.uniforms.fl_radius >= 0 {
+                gl::Uniform1f(pipeline.uniforms.fl_radius, flashlight.radius * scale_factor);
             }
-            if self.uniforms.fl_softness >= 0 {
-                gl::Uniform1f(self.uniforms.fl_softness, config.flashlight_softness);
+            if pipeline.uniforms.fl_softness >= 0 {
+                gl::Uniform1f(pipeline.uniforms.fl_softness, config.flashlight_softness);
             }
-            if self.uniforms.time >= 0 {
-                gl::Uniform1f(self.uniforms.time, elapsed_sec);
+            if pipeline.uniforms.time >= 0 {
+                gl::Uniform1f(pipeline.uniforms.time, elapsed_sec);
             }
-            if self.uniforms.border_width >= 0 {
-                gl::Uniform1f(self.uniforms.border_width, border.width_px);
+            if pipeline.uniforms.border_width >= 0 {
+                gl::Uniform1f(pipeline.uniforms.border_width, border.width_px);
             }
-            if self.uniforms.border_color >= 0 {
+            if pipeline.uniforms.border_color >= 0 {
                 gl::Uniform4f(
-                    self.uniforms.border_color,
+                    pipeline.uniforms.border_color,
                     border.color[0],
                     border.color[1],
                     border.color[2],
                     border.color[3],
                 );
             }
-            if self.uniforms.border_pulse >= 0 {
-                gl::Uniform1f(self.uniforms.border_pulse, border.pulse);
+            if pipeline.uniforms.border_pulse >= 0 {
+                gl::Uniform1f(pipeline.uniforms.border_pulse, border.pulse);
             }
 
             gl::DrawArrays(gl::TRIANGLES, 0, 3);
         }
 
         self.egl
-            .swap_buffers(self.egl_display, self.egl_surface)
+            .swap_buffers(self.egl_display, active.egl_surface)
             .context("eglSwapBuffers failed")?;
         Ok(())
     }
@@ -419,22 +509,31 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.egl.make_current(
-                self.egl_display,
-                Some(self.egl_surface),
-                Some(self.egl_surface),
-                Some(self.egl_context),
-            );
-            gl::DeleteProgram(self.program);
-            gl::DeleteTextures(1, &self.texture);
-            gl::DeleteVertexArrays(1, &self.vao);
+        if let Some(active) = self.active.take() {
+            if self
+                .egl
+                .make_current(
+                    self.egl_display,
+                    Some(active.egl_surface),
+                    Some(active.egl_surface),
+                    Some(self.egl_context),
+                )
+                .is_ok()
+            {
+                unsafe {
+                    if let Some(pipeline) = self.pipeline.take() {
+                        gl::DeleteProgram(pipeline.program);
+                        gl::DeleteVertexArrays(1, &pipeline.vao);
+                    }
+                    gl::DeleteTextures(1, &active.texture);
+                }
+            }
             let _ = self.egl.make_current(self.egl_display, None, None, None);
-            let _ = self.egl.destroy_surface(self.egl_display, self.egl_surface);
-            let _ = self.egl.destroy_context(self.egl_display, self.egl_context);
+            let _ = self.egl.destroy_surface(self.egl_display, active.egl_surface);
+            drop(active.wl_egl_window);
         }
-        // Destroy wl_egl_window after EGLSurface is destroyed and before terminating EGLDisplay.
-        self.wl_egl_window.take();
+        // Destroy context and display directly without surfaceless eglMakeCurrent.
+        let _ = self.egl.destroy_context(self.egl_display, self.egl_context);
         let _ = self.egl.terminate(self.egl_display);
     }
 }

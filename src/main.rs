@@ -9,21 +9,97 @@ mod shaders;
 mod wayland;
 
 use anyhow::{Result, anyhow};
-use capture::{CaptureError, CaptureOptions, capture_screen, notify_extension_release_freeze};
+use capture::{
+    CaptureError, CaptureOptions, CaptureSession, capture_screen, notify_extension_release_freeze,
+};
 use clap::Parser;
 use cli::Cli;
 use config::{Config, format_hex_color};
-use instance::{AcquireResult, SingleInstance};
+use instance::{AcquireResult, IpcCommand, SingleInstance};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
-use wayland::{WaylandOptions, WaylandSession};
+use wayland::{DaemonCliOverrides, WaylandOptions, WaylandSession};
 
 fn run_app(cli: Cli) -> Result<ExitCode> {
     if cli.new_config {
         let path = cli.config.unwrap_or_else(Config::default_path);
         Config::write_default(&path)?;
         println!("Generated default config at {}", path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if cli.quit_daemon {
+        if SingleInstance::send_only(IpcCommand::QuitDaemon) {
+            println!("Signaled goomer daemon to exit.");
+        } else {
+            println!("No running goomer daemon found.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if cli.daemon {
+        let instance = match SingleInstance::acquire_with_command(IpcCommand::Ping)? {
+            AcquireResult::Primary(inst) => inst,
+            AcquireResult::SignaledExisting => {
+                println!("goomer daemon is already running.");
+                return Ok(ExitCode::SUCCESS);
+            }
+        };
+
+        let (cfg, cfg_path) = Config::load_or_default(cli.config.as_deref())?;
+        if cli.verbose {
+            eprintln!("Loaded config from {}", cfg_path.display());
+        }
+
+        let overrides = DaemonCliOverrides {
+            flash: if cli.flash {
+                Some(true)
+            } else if cli.no_flash {
+                Some(false)
+            } else {
+                None
+            },
+            window_animation: if cli.window_animation {
+                Some(true)
+            } else if cli.no_window_animation {
+                Some(false)
+            } else {
+                None
+            },
+            border: cli.border_override(),
+        };
+
+        let capture_opts = CaptureOptions {
+            backend: cli.backend,
+            interactive: cli.interactive,
+            capture_flash: cli.effective_capture_flash(&cfg),
+            window_animation: cli.effective_window_animation(&cfg),
+            delay_ms: cli.delay,
+            image_path: None,
+            keep_screenshot: cli.keep_screenshot,
+            freeze_overlay: !cli.windowed,
+            cursor_shape: cfg.cursor_shape.as_str().to_string(),
+            border_enabled: overrides.border.unwrap_or(cfg.border),
+            border_color_hex: format_hex_color(cfg.border_color),
+            border_width: cfg.border_width,
+            border_alpha: cfg.border_alpha,
+            verbose: cli.verbose,
+        };
+
+        let wayland_opts = WaylandOptions {
+            config: cfg,
+            config_path: cfg_path,
+            custom_shader: cli.shader,
+            output_name: cli.output,
+            windowed: cli.windowed,
+            border_override: overrides.border,
+            verbose: cli.verbose,
+        };
+
+        let session = WaylandSession::preinit(wayland_opts)?;
+        let capture_session = CaptureSession::new();
+        session.run_daemon(instance, capture_session, capture_opts, overrides)?;
         return Ok(ExitCode::SUCCESS);
     }
 

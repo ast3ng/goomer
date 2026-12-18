@@ -1,8 +1,10 @@
 use crate::camera::Camera;
-use crate::capture::{CapturedImage, notify_extension_release_freeze};
-use crate::config::{Config, CursorShape};
+use crate::capture::{
+    CaptureError, CaptureOptions, CaptureSession, CapturedImage, notify_extension_release_freeze,
+};
+use crate::config::{Config, CursorShape, format_hex_color};
 use crate::flashlight::Flashlight;
-use crate::instance::SingleInstance;
+use crate::instance::{IpcCommand, SingleInstance};
 use crate::renderer::{BorderRenderState, EglPreInit, Renderer};
 use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -111,6 +113,7 @@ struct AppState {
     waiting_frame: bool,
     should_quit: bool,
     reload_shader_requested: bool,
+    window_gen: u64,
     start_time: Instant,
     last_update: Instant,
     img_size: [f32; 2],
@@ -161,11 +164,36 @@ impl AppState {
             waiting_frame: false,
             should_quit: false,
             reload_shader_requested: false,
+            window_gen: 0,
             start_time: now,
             last_update: now,
             img_size,
             verbose: opts.verbose,
         }
+    }
+
+    fn reset_for_new_window(&mut self, img_size: [f32; 2]) {
+        let now = Instant::now();
+        self.camera.reset();
+        self.flashlight = Flashlight::from_config(&self.config);
+        self.filter_override = None;
+        self.ctrl_left = false;
+        self.ctrl_right = false;
+        self.axis_accum = 0.0;
+        self.configured = false;
+        self.pending_resize = false;
+        self.waiting_frame = false;
+        self.last_applied_viewport = None;
+        self.last_applied_buffer_scale = 1;
+        self.fractional_scale_120 = None;
+        self.should_quit = false;
+        self.reload_shader_requested = false;
+        self.last_pointer_enter_serial = None;
+        self.window_gen = self.window_gen.wrapping_add(1);
+        self.start_time = now;
+        self.last_update = now;
+        self.img_size = img_size;
+        self.needs_redraw = true;
     }
 
     fn ctrl_held(&self) -> bool {
@@ -776,16 +804,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for AppState {
+impl Dispatch<wl_callback::WlCallback, u64> for AppState {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
-        _: &(),
+        window_gen: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
+            if *window_gen != state.window_gen || state.surface.is_none() {
+                return;
+            }
             state.waiting_frame = false;
             if state.camera.is_animating()
                 || state.flashlight.is_animating(&state.config)
@@ -797,6 +828,14 @@ impl Dispatch<wl_callback::WlCallback, ()> for AppState {
     }
 }
 
+/// Wayland and capture CLI overrides that remain active across config reloads in daemon mode.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DaemonCliOverrides {
+    pub flash: Option<bool>,
+    pub window_animation: Option<bool>,
+    pub border: Option<bool>,
+}
+
 /// Pre-initialized Wayland connection, globals, and EGL context ready for immediate presentation.
 pub struct WaylandSession {
     conn: Connection,
@@ -804,6 +843,289 @@ pub struct WaylandSession {
     state: AppState,
     opts: WaylandOptions,
     egl_preinit: EglPreInit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveExitReason {
+    UserQuit,
+    ToggleOff,
+    QuitDaemon,
+    Disconnected,
+}
+
+fn create_and_configure_window(
+    conn: &Connection,
+    event_queue: &mut wayland_client::EventQueue<AppState>,
+    state: &mut AppState,
+    opts: &WaylandOptions,
+    image: &CapturedImage,
+) -> Result<Option<wl_surface::WlSurface>> {
+    let qh = event_queue.handle();
+    state.reset_for_new_window([image.width as f32, image.height as f32]);
+
+    let compositor = state
+        .compositor
+        .clone()
+        .ok_or_else(|| anyhow!("Wayland compositor does not advertise wl_compositor"))?;
+    let wm_base = state
+        .xdg_wm_base
+        .clone()
+        .ok_or_else(|| anyhow!("Wayland compositor does not advertise xdg_wm_base"))?;
+
+    let surface = compositor.create_surface(&qh, ());
+    if let Some(vp) = state.viewporter.as_ref() {
+        state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
+    }
+    if let Some(fs_mgr) = state.fractional_scale_manager.as_ref() {
+        state.fractional_scale = Some(fs_mgr.get_fractional_scale(&surface, &qh, ()));
+    }
+
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    xdg_toplevel.set_title("goomer".to_string());
+    xdg_toplevel.set_app_id("goomer".to_string());
+
+    if !opts.windowed {
+        let target_output = opts.output_name.as_deref().and_then(|wanted| {
+            state
+                .outputs
+                .iter()
+                .find(|o| o.name.as_deref() == Some(wanted))
+                .map(|o| &o.wl_output)
+        });
+        if let Some(wanted) = opts.output_name.as_deref()
+            && target_output.is_none()
+            && opts.verbose
+        {
+            eprintln!("Requested output `{wanted}` not found; using compositor default output");
+        }
+        xdg_toplevel.set_fullscreen(target_output);
+    }
+
+    state.surface = Some(surface.clone());
+    state.xdg_surface = Some(xdg_surface);
+    state.xdg_toplevel = Some(xdg_toplevel);
+
+    surface.commit();
+    conn.flush().context("Wayland connection flush failed")?;
+    while !state.configured && !state.should_quit {
+        event_queue
+            .blocking_dispatch(state)
+            .context("Wayland configure dispatch failed")?;
+    }
+    if state.should_quit {
+        return Ok(None);
+    }
+
+    state.sync_surface_scaling();
+    Ok(Some(surface))
+}
+
+fn destroy_window_objects(
+    conn: &Connection,
+    event_queue: &mut wayland_client::EventQueue<AppState>,
+    state: &mut AppState,
+) {
+    if let Some(toplevel) = state.xdg_toplevel.take() {
+        toplevel.destroy();
+    }
+    if let Some(xdg_surface) = state.xdg_surface.take() {
+        xdg_surface.destroy();
+    }
+    if let Some(fs) = state.fractional_scale.take() {
+        fs.destroy();
+    }
+    if let Some(vp) = state.viewport.take() {
+        vp.destroy();
+    }
+    if let Some(surface) = state.surface.take() {
+        surface.destroy();
+    }
+    state.configured = false;
+    state.waiting_frame = false;
+    state.pending_resize = false;
+    state.last_applied_viewport = None;
+    state.last_applied_buffer_scale = 1;
+    let _ = conn.flush();
+    let _ = event_queue.dispatch_pending(state);
+}
+
+fn run_active_loop(
+    conn: &Connection,
+    event_queue: &mut wayland_client::EventQueue<AppState>,
+    state: &mut AppState,
+    surface: &wl_surface::WlSurface,
+    renderer: &mut Renderer,
+    instance: Option<&SingleInstance>,
+    mut capture_session: Option<&mut CaptureSession>,
+) -> Result<ActiveExitReason> {
+    let qh = event_queue.handle();
+
+    // Center the cursor reference before pointer motion arrives.
+    state.mouse_logical = [
+        state.logical_width as f64 * 0.5,
+        state.logical_height as f64 * 0.5,
+    ];
+    state.start_time = Instant::now();
+    state.last_update = state.start_time;
+    state.pending_resize = false;
+    state.needs_redraw = true;
+    let mut released_freeze = false;
+
+    while !state.should_quit {
+        event_queue
+            .dispatch_pending(state)
+            .context("Wayland dispatch_pending failed")?;
+        if state.should_quit {
+            return Ok(ActiveExitReason::UserQuit);
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(state.last_update).as_secs_f32();
+        state.last_update = now;
+
+        let win_f32 = state.physical_size_f32();
+        state
+            .camera
+            .update(dt, win_f32, state.img_size, &state.config);
+        state.flashlight.update(dt, &state.config);
+
+        let animating = state.camera.is_animating()
+            || state.flashlight.is_animating(&state.config)
+            || state.is_border_pulsing(now);
+
+        if state.reload_shader_requested {
+            state.reload_shader_requested = false;
+            match renderer.reload_shader(state.custom_shader.as_deref()) {
+                Ok(()) => {
+                    if state.verbose {
+                        eprintln!("Reloaded shader successfully");
+                    }
+                    state.needs_redraw = true;
+                }
+                Err(err) => {
+                    eprintln!("Shader reload error (keeping active shader): {err:#}");
+                }
+            }
+        }
+
+        if state.pending_resize {
+            state.sync_surface_scaling();
+            let (pw, ph) = state.physical_size();
+            renderer.resize(pw, ph);
+            state.pending_resize = false;
+            state.needs_redraw = true;
+        }
+
+        if !state.waiting_frame && (state.needs_redraw || animating) {
+            surface.frame(&qh, state.window_gen);
+            state.waiting_frame = true;
+
+            let mouse_px = state.mouse_physical();
+            let scale_f32 = state.scale_factor() as f32;
+            let elapsed = now.duration_since(state.start_time).as_secs_f32();
+            let border = BorderRenderState::from_config(
+                &state.config,
+                state.border_enabled(),
+                scale_f32,
+                state.border_pulse(now),
+            );
+            renderer.render(
+                &state.camera,
+                &state.flashlight,
+                mouse_px,
+                scale_f32,
+                &state.config,
+                state.filter_override,
+                border,
+                elapsed,
+            )?;
+            state.needs_redraw = false;
+        }
+
+        conn.flush().context("Wayland connection flush failed")?;
+        if !released_freeze {
+            released_freeze = true;
+            notify_extension_release_freeze(capture_session.as_deref_mut(), state.verbose);
+        }
+
+        if let Some(inst) = instance {
+            for cmd in inst.poll_commands() {
+                match cmd {
+                    IpcCommand::Toggle => return Ok(ActiveExitReason::ToggleOff),
+                    IpcCommand::QuitDaemon => return Ok(ActiveExitReason::QuitDaemon),
+                    IpcCommand::Ping => {}
+                }
+            }
+        }
+
+        let Some(read_guard) = event_queue.prepare_read() else {
+            continue;
+        };
+
+        let wl_fd = read_guard.connection_fd();
+        let ipc_fd = instance.map(|i| i.as_fd());
+        let mut poll_fds = Vec::with_capacity(2);
+        poll_fds.push(PollFd::new(&wl_fd, PollFlags::IN));
+        if let Some(ref fd) = ipc_fd {
+            poll_fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+
+        let timeout = if state.waiting_frame || animating {
+            Some(Timespec {
+                tv_sec: 0,
+                tv_nsec: Duration::from_millis(16).as_nanos() as _,
+            })
+        } else {
+            None
+        };
+
+        match poll(&mut poll_fds, timeout.as_ref()) {
+            Ok(n) if n > 0 => {
+                let wl_revents = poll_fds[0].revents();
+                let ipc_ready = poll_fds
+                    .get(1)
+                    .is_some_and(|p| p.revents().contains(PollFlags::IN));
+
+                if wl_revents.contains(PollFlags::IN) {
+                    read_guard
+                        .read()
+                        .context("Wayland socket read failed")?;
+                } else {
+                    drop(read_guard);
+                    if wl_revents.intersects(PollFlags::ERR | PollFlags::HUP) {
+                        return Ok(ActiveExitReason::Disconnected);
+                    }
+                }
+
+                if ipc_ready && let Some(inst) = instance {
+                    for cmd in inst.poll_commands() {
+                        match cmd {
+                            IpcCommand::Toggle => return Ok(ActiveExitReason::ToggleOff),
+                            IpcCommand::QuitDaemon => return Ok(ActiveExitReason::QuitDaemon),
+                            IpcCommand::Ping => {}
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                drop(read_guard);
+                if state.waiting_frame && animating {
+                    // Safety fallback if compositor skipped a frame callback while occluded.
+                    state.waiting_frame = false;
+                }
+            }
+            Err(rustix::io::Errno::INTR) => {
+                drop(read_guard);
+            }
+            Err(err) => {
+                drop(read_guard);
+                return Err(err).context("poll on Wayland display fd failed");
+            }
+        }
+    }
+
+    Ok(ActiveExitReason::UserQuit)
 }
 
 impl WaylandSession {
@@ -856,228 +1178,232 @@ impl WaylandSession {
             egl_preinit,
         } = self;
 
-        let qh = event_queue.handle();
-        state.img_size = [image.width as f32, image.height as f32];
-
-        let compositor = state
-            .compositor
-            .clone()
-            .ok_or_else(|| anyhow!("Wayland compositor does not advertise wl_compositor"))?;
-        let wm_base = state
-            .xdg_wm_base
-            .clone()
-            .ok_or_else(|| anyhow!("Wayland compositor does not advertise xdg_wm_base"))?;
-
-        let surface = compositor.create_surface(&qh, ());
-        if let Some(vp) = state.viewporter.as_ref() {
-            state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
-        }
-        if let Some(fs_mgr) = state.fractional_scale_manager.as_ref() {
-            state.fractional_scale = Some(fs_mgr.get_fractional_scale(&surface, &qh, ()));
-        }
-
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
-        xdg_toplevel.set_title("goomer".to_string());
-        xdg_toplevel.set_app_id("goomer".to_string());
-
-        if !opts.windowed {
-            let target_output = opts.output_name.as_deref().and_then(|wanted| {
-                state
-                    .outputs
-                    .iter()
-                    .find(|o| o.name.as_deref() == Some(wanted))
-                    .map(|o| &o.wl_output)
-            });
-            if let Some(wanted) = opts.output_name.as_deref()
-                && target_output.is_none()
-                && opts.verbose
-            {
-                eprintln!(
-                    "Requested output `{wanted}` not found; using compositor default output"
-                );
-            }
-            xdg_toplevel.set_fullscreen(target_output);
-        }
-
-        state.surface = Some(surface.clone());
-        state.xdg_surface = Some(xdg_surface);
-        state.xdg_toplevel = Some(xdg_toplevel);
-
-        surface.commit();
-        while !state.configured && !state.should_quit {
-            event_queue
-                .blocking_dispatch(&mut state)
-                .context("Wayland configure dispatch failed")?;
-        }
-        if state.should_quit {
+        let Some(surface) =
+            create_and_configure_window(&conn, &mut event_queue, &mut state, &opts, &image)?
+        else {
+            notify_extension_release_freeze(None, state.verbose);
             return Ok(());
-        }
+        };
 
-        state.sync_surface_scaling();
         let (init_w, init_h) = state.physical_size();
         let wl_surface_ptr = surface.id().as_ptr();
+        let mut renderer =
+            Renderer::from_preinit(egl_preinit, wl_surface_ptr, init_w, init_h, &image)?;
 
-        let mut renderer = Renderer::from_preinit(
-            egl_preinit,
-            wl_surface_ptr,
-            init_w,
-            init_h,
-            &image,
+        let _ = run_active_loop(
+            &conn,
+            &mut event_queue,
+            &mut state,
+            &surface,
+            &mut renderer,
+            instance.as_ref(),
+            None,
         )?;
+        Ok(())
+    }
 
-        // Center the cursor reference before pointer motion arrives.
-        state.mouse_logical = [
-            state.logical_width as f64 * 0.5,
-            state.logical_height as f64 * 0.5,
-        ];
-        state.pending_resize = false;
-        state.needs_redraw = true;
-        let mut released_freeze = false;
+    /// Runs a pre-warmed background daemon loop waiting on the IPC socket for instant toggle activation.
+    pub fn run_daemon(
+        self,
+        instance: SingleInstance,
+        mut capture_session: CaptureSession,
+        mut capture_opts: CaptureOptions,
+        cli_overrides: DaemonCliOverrides,
+    ) -> Result<()> {
+        let Self {
+            conn,
+            mut event_queue,
+            mut state,
+            opts,
+            egl_preinit,
+        } = self;
 
-    while !state.should_quit {
-        event_queue
-            .dispatch_pending(&mut state)
-            .context("Wayland dispatch_pending failed")?;
-        if state.should_quit {
-            break;
+        let mut renderer = Renderer::from_preinit_detached(egl_preinit);
+        if state.verbose {
+            eprintln!(
+                "goomer daemon ready (listening on {})",
+                SingleInstance::socket_path().display()
+            );
         }
 
-        let now = Instant::now();
-        let dt = now.duration_since(state.last_update).as_secs_f32();
-        state.last_update = now;
+        loop {
+            event_queue
+                .dispatch_pending(&mut state)
+                .context("Wayland dispatch_pending failed in daemon idle loop")?;
+            conn.flush().context("Wayland connection flush failed")?;
 
-        let win_f32 = state.physical_size_f32();
-        state
-            .camera
-            .update(dt, win_f32, state.img_size, &state.config);
-        state.flashlight.update(dt, &state.config);
-
-        let animating = state.camera.is_animating()
-            || state.flashlight.is_animating(&state.config)
-            || state.is_border_pulsing(now);
-
-        if state.reload_shader_requested {
-            state.reload_shader_requested = false;
-            match renderer.reload_shader(state.custom_shader.as_deref()) {
-                Ok(()) => {
-                    if state.verbose {
-                        eprintln!("Reloaded shader successfully");
-                    }
-                    state.needs_redraw = true;
-                }
-                Err(err) => {
-                    eprintln!("Shader reload error (keeping active shader): {err:#}");
+            let mut activate = false;
+            let mut exit_daemon = false;
+            for cmd in instance.poll_commands() {
+                match cmd {
+                    IpcCommand::Toggle => activate = true,
+                    IpcCommand::QuitDaemon => exit_daemon = true,
+                    IpcCommand::Ping => {}
                 }
             }
-        }
+            if exit_daemon {
+                break;
+            }
 
-        if state.pending_resize {
-            state.sync_surface_scaling();
-            let (pw, ph) = state.physical_size();
-            renderer.resize(pw, ph);
-            state.pending_resize = false;
-            state.needs_redraw = true;
-        }
+            if !activate {
+                let Some(read_guard) = event_queue.prepare_read() else {
+                    continue;
+                };
+                let wl_fd = read_guard.connection_fd();
+                let ipc_fd = instance.as_fd();
+                let mut poll_fds = [
+                    PollFd::new(&wl_fd, PollFlags::IN),
+                    PollFd::new(&ipc_fd, PollFlags::IN),
+                ];
 
-        if !state.waiting_frame && (state.needs_redraw || animating) {
-            surface.frame(&qh, ());
-            state.waiting_frame = true;
+                match poll(&mut poll_fds, None) {
+                    Ok(_) => {
+                        let wl_revents = poll_fds[0].revents();
+                        let ipc_ready = poll_fds[1].revents().contains(PollFlags::IN);
+                        if wl_revents.contains(PollFlags::IN) {
+                            read_guard
+                                .read()
+                                .context("Wayland socket read failed in daemon idle loop")?;
+                        } else {
+                            drop(read_guard);
+                            if wl_revents.intersects(PollFlags::ERR | PollFlags::HUP) {
+                                break;
+                            }
+                        }
 
-            let mouse_px = state.mouse_physical();
-            let scale_f32 = state.scale_factor() as f32;
-            let elapsed = now.duration_since(state.start_time).as_secs_f32();
-            let border = BorderRenderState::from_config(
-                &state.config,
-                state.border_enabled(),
-                scale_f32,
-                state.border_pulse(now),
-            );
-            renderer.render(
-                &state.camera,
-                &state.flashlight,
-                mouse_px,
-                scale_f32,
-                &state.config,
-                state.filter_override,
-                border,
-                elapsed,
-            )?;
-            state.needs_redraw = false;
-        }
-
-        conn.flush().context("Wayland connection flush failed")?;
-        if !released_freeze {
-            released_freeze = true;
-            notify_extension_release_freeze(None, state.verbose);
-        }
-
-        if state.should_quit
-            || instance.as_ref().is_some_and(|i| i.poll_quit_requested())
-        {
-            break;
-        }
-
-        let Some(read_guard) = event_queue.prepare_read() else {
-            continue;
-        };
-
-        let wl_fd = read_guard.connection_fd();
-        let ipc_fd = instance.as_ref().map(|i| i.as_fd());
-        let mut poll_fds = Vec::with_capacity(2);
-        poll_fds.push(PollFd::new(&wl_fd, PollFlags::IN));
-        if let Some(ref fd) = ipc_fd {
-            poll_fds.push(PollFd::new(fd, PollFlags::IN));
-        }
-
-        let timeout = if state.waiting_frame || animating {
-            Some(Timespec {
-                tv_sec: 0,
-                tv_nsec: Duration::from_millis(16).as_nanos() as _,
-            })
-        } else {
-            None
-        };
-
-        match poll(&mut poll_fds, timeout.as_ref()) {
-            Ok(n) if n > 0 => {
-                let wl_revents = poll_fds[0].revents();
-                let ipc_ready = poll_fds
-                    .get(1)
-                    .is_some_and(|p| p.revents().contains(PollFlags::IN));
-
-                if wl_revents.contains(PollFlags::IN) {
-                    read_guard
-                        .read()
-                        .context("Wayland socket read failed")?;
-                } else {
-                    drop(read_guard);
-                    if wl_revents.intersects(PollFlags::ERR | PollFlags::HUP) {
-                        break;
+                        if ipc_ready {
+                            for cmd in instance.poll_commands() {
+                                match cmd {
+                                    IpcCommand::Toggle => activate = true,
+                                    IpcCommand::QuitDaemon => exit_daemon = true,
+                                    IpcCommand::Ping => {}
+                                }
+                            }
+                        }
+                    }
+                    Err(rustix::io::Errno::INTR) => {
+                        drop(read_guard);
+                    }
+                    Err(err) => {
+                        drop(read_guard);
+                        return Err(err).context("poll in daemon idle loop failed");
                     }
                 }
-
-                if ipc_ready && instance.as_ref().is_some_and(|i| i.poll_quit_requested()) {
-                    state.should_quit = true;
+                if exit_daemon {
                     break;
                 }
-            }
-            Ok(_) => {
-                drop(read_guard);
-                if state.waiting_frame && animating {
-                    // Safety fallback if compositor skipped a frame callback while occluded.
-                    state.waiting_frame = false;
+                if !activate {
+                    continue;
                 }
             }
-            Err(rustix::io::Errno::INTR) => {
-                drop(read_guard);
+
+            // Refresh configuration before each capture so edits apply immediately in daemon mode.
+            if state.config_path.exists() {
+                match Config::load_or_default(Some(&state.config_path)) {
+                    Ok((new_cfg, _)) => state.config = new_cfg,
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: failed to reload config `{}`: {err:#}",
+                            state.config_path.display()
+                        );
+                    }
+                }
             }
-            Err(err) => {
-                drop(read_guard);
-                return Err(err).context("poll on Wayland display fd failed");
+            capture_opts.capture_flash = cli_overrides
+                .flash
+                .unwrap_or(state.config.capture_flash);
+            capture_opts.window_animation = cli_overrides
+                .window_animation
+                .unwrap_or(state.config.window_animation);
+            capture_opts.border_enabled = cli_overrides.border.unwrap_or(state.config.border);
+            capture_opts.cursor_shape = state.config.cursor_shape.as_str().to_string();
+            capture_opts.border_color_hex = format_hex_color(state.config.border_color);
+            capture_opts.border_width = state.config.border_width;
+            capture_opts.border_alpha = state.config.border_alpha;
+
+            let t_cap = Instant::now();
+            let image = match capture_session.capture_screen(&capture_opts) {
+                Ok(img) => img,
+                Err(CaptureError::Cancelled) => {
+                    notify_extension_release_freeze(Some(&mut capture_session), state.verbose);
+                    continue;
+                }
+                Err(err) => {
+                    notify_extension_release_freeze(Some(&mut capture_session), state.verbose);
+                    eprintln!("goomer daemon capture error: {err:#}");
+                    continue;
+                }
+            };
+            let cap_elapsed = t_cap.elapsed();
+
+            let mut aborted_during_capture = false;
+            let mut quit_during_capture = false;
+            for cmd in instance.poll_commands() {
+                match cmd {
+                    IpcCommand::Toggle => aborted_during_capture = true,
+                    IpcCommand::QuitDaemon => quit_during_capture = true,
+                    IpcCommand::Ping => {}
+                }
+            }
+            if quit_during_capture {
+                notify_extension_release_freeze(Some(&mut capture_session), state.verbose);
+                break;
+            }
+            if aborted_during_capture {
+                notify_extension_release_freeze(Some(&mut capture_session), state.verbose);
+                continue;
+            }
+
+            let t_win = Instant::now();
+            let Some(surface) = create_and_configure_window(
+                &conn,
+                &mut event_queue,
+                &mut state,
+                &opts,
+                &image,
+            )?
+            else {
+                destroy_window_objects(&conn, &mut event_queue, &mut state);
+                notify_extension_release_freeze(Some(&mut capture_session), state.verbose);
+                continue;
+            };
+
+            let (init_w, init_h) = state.physical_size();
+            let wl_surface_ptr = surface.id().as_ptr();
+            if let Err(err) = renderer.attach_surface(wl_surface_ptr, init_w, init_h, &image) {
+                destroy_window_objects(&conn, &mut event_queue, &mut state);
+                notify_extension_release_freeze(Some(&mut capture_session), state.verbose);
+                return Err(err);
+            }
+
+            if state.verbose {
+                eprintln!(
+                    "Daemon presented {}x{} ([daemon timing] capture={:.1}ms, window_ready={:.1}ms)",
+                    image.width,
+                    image.height,
+                    cap_elapsed.as_secs_f64() * 1000.0,
+                    t_win.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+
+            let exit_reason = run_active_loop(
+                &conn,
+                &mut event_queue,
+                &mut state,
+                &surface,
+                &mut renderer,
+                Some(&instance),
+                Some(&mut capture_session),
+            )?;
+
+            renderer.detach_surface();
+            destroy_window_objects(&conn, &mut event_queue, &mut state);
+
+            match exit_reason {
+                ActiveExitReason::QuitDaemon | ActiveExitReason::Disconnected => break,
+                ActiveExitReason::UserQuit | ActiveExitReason::ToggleOff => {}
             }
         }
-    }
 
         Ok(())
     }
