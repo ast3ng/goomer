@@ -60,6 +60,7 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
 
     let capture_flash = cli.effective_capture_flash(&cfg);
     let window_animation = cli.effective_window_animation(&cfg);
+    let border_override = cli.border_override();
 
     let capture_opts = CaptureOptions {
         backend: cli.backend,
@@ -78,6 +79,7 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         custom_shader: cli.shader,
         output_name: cli.output,
         windowed: cli.windowed,
+        border_override,
         verbose: cli.verbose,
     };
 

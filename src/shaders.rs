@@ -58,6 +58,9 @@ uniform float u_fl_shadow;
 uniform float u_fl_radius;
 uniform float u_fl_softness;
 uniform float u_time;
+uniform float u_border_width;
+uniform vec4 u_border_color;
+uniform float u_border_pulse;
 
 void main() {
     vec2 screen_px = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
@@ -79,6 +82,19 @@ void main() {
         float spot = 1.0 - smoothstep(max(u_fl_radius - edge, 0.0), u_fl_radius + edge, dist);
         float shade = mix(1.0 - u_fl_shadow, 1.0, spot);
         color *= shade;
+    }
+
+    if (u_border_width > 0.5 && u_border_color.a > 0.001) {
+        float edge_dist = min(
+            min(screen_px.x, u_resolution.x - screen_px.x),
+            min(screen_px.y, u_resolution.y - screen_px.y)
+        );
+        float bw = u_border_width * (1.0 + 0.6 * u_border_pulse);
+        float border_mask = 1.0 - smoothstep(max(bw - 1.0, 0.0), bw, edge_dist);
+        float alpha = clamp(u_border_color.a + 0.25 * u_border_pulse, 0.0, 1.0);
+        float glow = (1.0 - smoothstep(0.0, bw * 4.0, edge_dist)) * 0.22 * u_border_pulse;
+        float mix_factor = clamp(border_mask * alpha + glow, 0.0, 1.0);
+        color = mix(color, u_border_color.rgb, mix_factor);
     }
 
     frag_color = vec4(color, 1.0);
@@ -101,6 +117,9 @@ uniform float u_fl_shadow;
 uniform float u_fl_radius;
 uniform float u_fl_softness;
 uniform float u_time;
+uniform float u_border_width;
+uniform vec4 u_border_color;
+uniform float u_border_pulse;
 
 void main() {
     vec2 screen_px = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
@@ -122,6 +141,19 @@ void main() {
         float spot = 1.0 - smoothstep(max(u_fl_radius - edge, 0.0), u_fl_radius + edge, dist);
         float shade = mix(1.0 - u_fl_shadow, 1.0, spot);
         color *= shade;
+    }
+
+    if (u_border_width > 0.5 && u_border_color.a > 0.001) {
+        float edge_dist = min(
+            min(screen_px.x, u_resolution.x - screen_px.x),
+            min(screen_px.y, u_resolution.y - screen_px.y)
+        );
+        float bw = u_border_width * (1.0 + 0.6 * u_border_pulse);
+        float border_mask = 1.0 - smoothstep(max(bw - 1.0, 0.0), bw, edge_dist);
+        float alpha = clamp(u_border_color.a + 0.25 * u_border_pulse, 0.0, 1.0);
+        float glow = (1.0 - smoothstep(0.0, bw * 4.0, edge_dist)) * 0.22 * u_border_pulse;
+        float mix_factor = clamp(border_mask * alpha + glow, 0.0, 1.0);
+        color = mix(color, u_border_color.rgb, mix_factor);
     }
 
     frag_color = vec4(color, 1.0);
@@ -163,6 +195,9 @@ mod tests {
                 "u_fl_radius",
                 "u_fl_softness",
                 "u_time",
+                "u_border_width",
+                "u_border_color",
+                "u_border_pulse",
             ] {
                 assert!(frag.contains(uniform), "missing uniform {uniform} in {api:?}");
             }

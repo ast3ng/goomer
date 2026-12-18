@@ -1,9 +1,9 @@
 use crate::camera::Camera;
 use crate::capture::CapturedImage;
-use crate::config::Config;
+use crate::config::{Config, CursorShape};
 use crate::flashlight::Flashlight;
 use crate::instance::SingleInstance;
-use crate::renderer::{EglPreInit, Renderer};
+use crate::renderer::{BorderRenderState, EglPreInit, Renderer};
 use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::ffi::c_void;
@@ -44,6 +44,7 @@ const KEY_DOWN: u32 = 108;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
+const BORDER_PULSE_DURATION: f32 = 0.25;
 
 /// Options passed to the Wayland presentation loop.
 #[derive(Debug, Clone)]
@@ -53,6 +54,7 @@ pub struct WaylandOptions {
     pub custom_shader: Option<PathBuf>,
     pub output_name: Option<String>,
     pub windowed: bool,
+    pub border_override: Option<bool>,
     pub verbose: bool,
 }
 
@@ -93,10 +95,12 @@ struct AppState {
     last_applied_buffer_scale: i32,
 
     mouse_logical: [f64; 2],
+    last_pointer_enter_serial: Option<u32>,
     ctrl_left: bool,
     ctrl_right: bool,
     axis_accum: f64,
     filter_override: Option<bool>,
+    border_override: Option<bool>,
 
     camera: Camera,
     flashlight: Flashlight,
@@ -142,10 +146,12 @@ impl AppState {
             last_applied_viewport: None,
             last_applied_buffer_scale: 1,
             mouse_logical: [640.0, 360.0],
+            last_pointer_enter_serial: None,
             ctrl_left: false,
             ctrl_right: false,
             axis_accum: 0.0,
             filter_override: None,
+            border_override: opts.border_override,
             camera: Camera::new(),
             flashlight,
             config: opts.config,
@@ -227,10 +233,47 @@ impl AppState {
         }
     }
 
+    fn idle_cursor_shape(&self) -> wp_cursor_shape_device_v1::Shape {
+        match self.config.cursor_shape {
+            CursorShape::ZoomIn => wp_cursor_shape_device_v1::Shape::ZoomIn,
+            CursorShape::Grab => wp_cursor_shape_device_v1::Shape::Grab,
+            CursorShape::Crosshair => wp_cursor_shape_device_v1::Shape::Crosshair,
+            CursorShape::Default => wp_cursor_shape_device_v1::Shape::Default,
+        }
+    }
+
+    fn border_enabled(&self) -> bool {
+        self.border_override.unwrap_or(self.config.border)
+    }
+
+    fn border_pulse(&self, now: Instant) -> f32 {
+        if !self.border_enabled() || !self.config.border_pulse {
+            return 0.0;
+        }
+        let elapsed = now.duration_since(self.start_time).as_secs_f32();
+        if elapsed < BORDER_PULSE_DURATION {
+            let t = 1.0 - (elapsed / BORDER_PULSE_DURATION).clamp(0.0, 1.0);
+            t * t
+        } else {
+            0.0
+        }
+    }
+
+    fn is_border_pulsing(&self, now: Instant) -> bool {
+        self.border_enabled()
+            && self.config.border_pulse
+            && now.duration_since(self.start_time).as_secs_f32() < BORDER_PULSE_DURATION
+    }
+
     fn reload_config(&mut self) {
         match Config::load_or_default(Some(&self.config_path)) {
             Ok((new_cfg, _)) => {
                 self.config = new_cfg;
+                if !self.camera.dragging
+                    && let Some(serial) = self.last_pointer_enter_serial
+                {
+                    self.set_cursor_shape(self.idle_cursor_shape(), serial);
+                }
                 self.needs_redraw = true;
                 if self.verbose {
                     eprintln!("Reloaded config from {}", self.config_path.display());
@@ -238,6 +281,11 @@ impl AppState {
             }
             Err(_) if !self.config_path.exists() => {
                 self.config = Config::default();
+                if !self.camera.dragging
+                    && let Some(serial) = self.last_pointer_enter_serial
+                {
+                    self.set_cursor_shape(self.idle_cursor_shape(), serial);
+                }
                 self.needs_redraw = true;
                 eprintln!(
                     "Config file `{}` does not exist; reverted to defaults",
@@ -538,6 +586,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 ..
             } => {
                 state.mouse_logical = [surface_x, surface_y];
+                state.last_pointer_enter_serial = Some(serial);
                 if state.cursor_shape_device.is_none()
                     && let (Some(mgr), Some(ptr)) = (&state.cursor_shape_manager, &state.pointer)
                 {
@@ -546,7 +595,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 let shape = if state.camera.dragging {
                     wp_cursor_shape_device_v1::Shape::Grabbing
                 } else {
-                    wp_cursor_shape_device_v1::Shape::Default
+                    state.idle_cursor_shape()
                 };
                 state.set_cursor_shape(shape, serial);
                 if state.flashlight.enabled {
@@ -582,7 +631,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 }
                 (BTN_LEFT, wl_pointer::ButtonState::Released) => {
                     state.camera.end_drag(Instant::now());
-                    state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default, serial);
+                    state.set_cursor_shape(state.idle_cursor_shape(), serial);
                     state.needs_redraw = true;
                 }
                 (BTN_MIDDLE, wl_pointer::ButtonState::Pressed) => {
@@ -738,7 +787,10 @@ impl Dispatch<wl_callback::WlCallback, ()> for AppState {
     ) {
         if let wl_callback::Event::Done { .. } = event {
             state.waiting_frame = false;
-            if state.camera.is_animating() || state.flashlight.is_animating(&state.config) {
+            if state.camera.is_animating()
+                || state.flashlight.is_animating(&state.config)
+                || state.is_border_pulsing(Instant::now())
+            {
                 state.needs_redraw = true;
             }
         }
@@ -900,8 +952,9 @@ impl WaylandSession {
             .update(dt, win_f32, state.img_size, &state.config);
         state.flashlight.update(dt, &state.config);
 
-        let animating =
-            state.camera.is_animating() || state.flashlight.is_animating(&state.config);
+        let animating = state.camera.is_animating()
+            || state.flashlight.is_animating(&state.config)
+            || state.is_border_pulsing(now);
 
         if state.reload_shader_requested {
             state.reload_shader_requested = false;
@@ -933,6 +986,12 @@ impl WaylandSession {
             let mouse_px = state.mouse_physical();
             let scale_f32 = state.scale_factor() as f32;
             let elapsed = now.duration_since(state.start_time).as_secs_f32();
+            let border = BorderRenderState::from_config(
+                &state.config,
+                state.border_enabled(),
+                scale_f32,
+                state.border_pulse(now),
+            );
             renderer.render(
                 &state.camera,
                 &state.flashlight,
@@ -940,6 +999,7 @@ impl WaylandSession {
                 scale_f32,
                 &state.config,
                 state.filter_override,
+                border,
                 elapsed,
             )?;
             state.needs_redraw = false;

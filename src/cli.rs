@@ -77,6 +77,14 @@ pub struct Cli {
     #[arg(long = "no-window-animation", conflicts_with = "window_animation")]
     pub no_window_animation: bool,
 
+    /// Enable the viewport status border while goomer is active.
+    #[arg(long = "border", conflicts_with = "no_border")]
+    pub border: bool,
+
+    /// Disable the viewport status border while goomer is active.
+    #[arg(long = "no-border", conflicts_with = "border")]
+    pub no_border: bool,
+
     /// Allow launching multiple goomer instances instead of toggling the existing one off.
     #[arg(long = "allow-multiple")]
     pub allow_multiple: bool,
@@ -110,6 +118,17 @@ impl Cli {
             false
         } else {
             cfg.window_animation
+        }
+    }
+
+    /// Returns an explicit border override if `--border` or `--no-border` was passed.
+    pub fn border_override(&self) -> Option<bool> {
+        if self.border {
+            Some(true)
+        } else if self.no_border {
+            Some(false)
+        } else {
+            None
         }
     }
 }

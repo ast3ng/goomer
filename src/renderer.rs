@@ -60,6 +60,9 @@ struct UniformLocations {
     fl_radius: GLint,
     fl_softness: GLint,
     time: GLint,
+    border_width: GLint,
+    border_color: GLint,
+    border_pulse: GLint,
 }
 
 impl UniformLocations {
@@ -80,6 +83,40 @@ impl UniformLocations {
             fl_radius: loc("u_fl_radius"),
             fl_softness: loc("u_fl_softness"),
             time: loc("u_time"),
+            border_width: loc("u_border_width"),
+            border_color: loc("u_border_color"),
+            border_pulse: loc("u_border_pulse"),
+        }
+    }
+}
+
+/// Visual status border parameters passed to the fragment shader per frame.
+#[derive(Debug, Clone, Copy)]
+pub struct BorderRenderState {
+    pub width_px: f32,
+    pub color: [f32; 4],
+    pub pulse: f32,
+}
+
+impl BorderRenderState {
+    /// Computes physical-pixel border parameters from configuration and entry pulse progress.
+    pub fn from_config(config: &Config, enabled: bool, scale_factor: f32, pulse: f32) -> Self {
+        if !enabled || config.border_width <= 0.0 || config.border_alpha <= 0.0 {
+            return Self {
+                width_px: 0.0,
+                color: [0.0; 4],
+                pulse: 0.0,
+            };
+        }
+        Self {
+            width_px: config.border_width * scale_factor.max(1.0),
+            color: [
+                config.border_color[0],
+                config.border_color[1],
+                config.border_color[2],
+                config.border_alpha,
+            ],
+            pulse: pulse.clamp(0.0, 1.0),
         }
     }
 }
@@ -292,6 +329,7 @@ impl Renderer {
         scale_factor: f32,
         config: &Config,
         filter_override: Option<bool>,
+        border: BorderRenderState,
         elapsed_sec: f32,
     ) -> Result<()> {
         let win_size = [self.viewport_size[0] as f32, self.viewport_size[1] as f32];
@@ -352,6 +390,21 @@ impl Renderer {
             }
             if self.uniforms.time >= 0 {
                 gl::Uniform1f(self.uniforms.time, elapsed_sec);
+            }
+            if self.uniforms.border_width >= 0 {
+                gl::Uniform1f(self.uniforms.border_width, border.width_px);
+            }
+            if self.uniforms.border_color >= 0 {
+                gl::Uniform4f(
+                    self.uniforms.border_color,
+                    border.color[0],
+                    border.color[1],
+                    border.color[2],
+                    border.color[3],
+                );
+            }
+            if self.uniforms.border_pulse >= 0 {
+                gl::Uniform1f(self.uniforms.border_pulse, border.pulse);
             }
 
             gl::DrawArrays(gl::TRIANGLES, 0, 3);
