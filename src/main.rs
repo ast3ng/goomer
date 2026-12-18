@@ -9,10 +9,10 @@ mod shaders;
 mod wayland;
 
 use anyhow::{Result, anyhow};
-use capture::{CaptureError, CaptureOptions, capture_screen};
+use capture::{CaptureError, CaptureOptions, capture_screen, notify_extension_release_freeze};
 use clap::Parser;
 use cli::Cli;
-use config::Config;
+use config::{Config, format_hex_color};
 use instance::{AcquireResult, SingleInstance};
 use std::process::ExitCode;
 use std::thread;
@@ -61,6 +61,7 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
     let capture_flash = cli.effective_capture_flash(&cfg);
     let window_animation = cli.effective_window_animation(&cfg);
     let border_override = cli.border_override();
+    let border_enabled = border_override.unwrap_or(cfg.border);
 
     let capture_opts = CaptureOptions {
         backend: cli.backend,
@@ -70,6 +71,12 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         delay_ms: 0,
         image_path: cli.image,
         keep_screenshot: cli.keep_screenshot,
+        freeze_overlay: !cli.windowed,
+        cursor_shape: cfg.cursor_shape.as_str().to_string(),
+        border_enabled,
+        border_color_hex: format_hex_color(cfg.border_color),
+        border_width: cfg.border_width,
+        border_alpha: cfg.border_alpha,
         verbose: cli.verbose,
     };
 
@@ -101,17 +108,28 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
     let image = match capture_res {
         Ok(img) => img,
         Err(CaptureError::Cancelled) => {
+            notify_extension_release_freeze(None, cli.verbose);
             if cli.verbose {
                 eprintln!("Screenshot cancelled by user.");
             }
             return Ok(ExitCode::SUCCESS);
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => {
+            notify_extension_release_freeze(None, cli.verbose);
+            return Err(err.into());
+        }
     };
 
-    let session = session_res?;
+    let session = match session_res {
+        Ok(s) => s,
+        Err(err) => {
+            notify_extension_release_freeze(None, cli.verbose);
+            return Err(err);
+        }
+    };
 
     if instance.as_ref().is_some_and(|i| i.poll_quit_requested()) {
+        notify_extension_release_freeze(None, cli.verbose);
         if cli.verbose {
             eprintln!("Toggle-quit requested during capture; exiting.");
         }

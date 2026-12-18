@@ -3,5 +3,5 @@
   "name": "Goomer Helper",
   "description": "Flash-free screenshot capture and animation-free window transitions for the goomer screen zoomer.",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
-  "version": 2
+  "version": 3
 }

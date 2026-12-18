@@ -1,5 +1,5 @@
 use crate::camera::Camera;
-use crate::capture::CapturedImage;
+use crate::capture::{CapturedImage, notify_extension_release_freeze};
 use crate::config::{Config, CursorShape};
 use crate::flashlight::Flashlight;
 use crate::instance::SingleInstance;
@@ -933,6 +933,7 @@ impl WaylandSession {
         ];
         state.pending_resize = false;
         state.needs_redraw = true;
+        let mut released_freeze = false;
 
     while !state.should_quit {
         event_queue
@@ -1006,6 +1007,10 @@ impl WaylandSession {
         }
 
         conn.flush().context("Wayland connection flush failed")?;
+        if !released_freeze {
+            released_freeze = true;
+            notify_extension_release_freeze(None, state.verbose);
+        }
 
         if state.should_quit
             || instance.as_ref().is_some_and(|i| i.poll_quit_requested())
